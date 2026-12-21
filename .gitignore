@@ -1,0 +1,10 @@
+third_party/
+toolchain/
+captures/
+backup/
+build/
+fw/build-*/
+__pycache__/
+*.obj
+*.exe
+*.pdb
