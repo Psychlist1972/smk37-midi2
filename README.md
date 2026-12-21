@@ -1,8 +1,10 @@
 # MIDI 2.0 firmware for the M-VAVE SMK-37 Pro and Elite
 
-This is experimental firmware that turns an M-VAVE SMK-37 Pro or SMK-37 Elite keyboard into a MIDI 2.0 controller. Over USB, it's a USB MIDI 2.0 device. Over Bluetooth LE, it offers an early preview of MIDI 2.0 that's based on a draft specification.
+This is experimental firmware that turns an M-VAVE SMK-37 Pro or SMK-37 Elite keyboard into a MIDI 2.0 controller. Over USB, it's a USB MIDI 2.0 device. Over Bluetooth LE, it offers an early preview of Bluetooth MIDI 2.0 that's based on a draft specification.
 
 It's a personal project by Pete Brown. It isn't made, supported or endorsed by M-VAVE, JieLi, Microsoft or the MIDI Association. Product names are used only to say which hardware it runs on. Installing custom firmware is at your own risk.
+
+Nothing here conveys any additional rights over the third-party licenses contained in this repo.
 
 ## What it does
 
@@ -31,7 +33,7 @@ Ready-made firmware packages aren't published yet. The [License](#license) secti
 
 ## About the Bluetooth preview
 
-The Bluetooth LE MIDI 2.0 support is based on a draft of the specification. It's here so people can try MIDI 2.0 over Bluetooth early, and it will change. It's not a reference, and neither is any host's preview support for it. If you're building your own product, use the official specification from the MIDI Association when it's released, which is expected in early 2027.
+The Bluetooth LE MIDI 2.0 support is based on a draft of the specification. It's here so people can try MIDI 2.0 over Bluetooth early, and it may change. It's not a reference, and neither is any host's preview support for it. If you're building your own product, use the official specification from the MIDI Association when it's released, which is expected in early 2027.
 
 To use it, you need a host with preview support for Bluetooth LE MIDI 2.0, such as the preview in Windows MIDI Services. A newer host may stop working with this firmware until the firmware is updated to the official specification.
 
