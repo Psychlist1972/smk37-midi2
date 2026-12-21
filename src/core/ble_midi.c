@@ -214,3 +214,8 @@ int mu_ble1_packet_add_ump(mu_ble1_packet *p, uint16_t timestamp_ms, uint32_t wo
     if (mu_usb_midi1_event_from_ump(word0, event) == 0) return -1;
     return mu_ble1_packet_add(p, timestamp_ms, event + 1, message_length(event[1]));
 }
+
+int mu_ble_hold(size_t stack_backlog, size_t pending_bytes, size_t payload, uint32_t held_us, uint32_t hold_limit_us)
+{
+    return stack_backlog > 0 && pending_bytes < payload && held_us < hold_limit_us;
+}

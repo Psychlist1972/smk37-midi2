@@ -94,6 +94,9 @@ int mu_jr_schedule_is_due(const mu_jr_schedule *s, uint32_t now);
 // burst carries on from the next time still ahead, on the same grid, rather than sending the ones it missed in a rush.
 void mu_jr_schedule_advance(mu_jr_schedule *s, uint32_t now);
 
+// The first JR Timestamp in a UMP notification (big-endian words, message by message), which is the oldest message's
+// time. Returns 1 and sets *jr_time, or 0 when there is none or the payload ends inside a message.
+int mu_jr_first_timestamp(const uint8_t *payload, size_t length, uint16_t *jr_time);
 #ifdef __cplusplus
 }
 #endif

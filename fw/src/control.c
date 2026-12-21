@@ -289,6 +289,9 @@ static void load_report_send(void)
     u32 words[SMK37_LOAD_REPORT_WORDS];
 
     perf_report(values);
+#if SMK37_BLE
+    ble_midi_server_report(values);
+#endif
     if (g_transport == TRANSPORT_USB) {
         const size_t count = smk37_load_report(g_map.key_group, values, words, SMK37_LOAD_REPORT_WORDS);
         if (count) {

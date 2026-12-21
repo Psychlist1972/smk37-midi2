@@ -16,6 +16,7 @@
 #include "le_common.h"
 #include "event/bt_event.h"
 #include "third_party/common/ble_user.h"
+#include "syscfg_id.h"
 
 #include "ble/ble_midi_server.h"
 #include "midi2_identity.h"
@@ -44,6 +45,9 @@
 // Bigger numbers run first. Above the control task (20) so a queued event goes out at once, below the USB task (22).
 #define SENDER_PRIORITY       21
 #define SENDER_STACK          500  // In 4-byte units.
+
+// How often the sender looks at the stack's buffer while it holds messages back: about 1 ms (31 JR ticks of 32 us).
+#define HOLD_POLL_JR_TICKS    31
 
 static u8 g_att_ram[ATT_RAM_BUFSIZE] __attribute__((aligned(4)));
 
@@ -82,6 +86,23 @@ static u32 g_epoch;
 static mu_jr_time g_jr_time;
 static u32 g_interval_us;
 static u32 g_clock_generation;
+
+// What the sender did since the last load report (core/load_report.h). The sender task counts, under g_lock.
+static struct {
+    u32 notifications;
+    u32 clocks;
+    u32 stamped;
+    u32 wait_us;
+    u32 wait_peak_us;
+    u32 blocked;
+    u32 backlog_peak;
+    u32 held;
+} g_stats;
+
+// The LE transmit power level in use (set_transmit_power), and the level the keyboard's configuration gives, or all
+// ones when it gives none. Set once at start-up.
+static u8 g_ble_tx_level;
+static u32 g_ble_tx_configured = 0xFFFFFFFFu;
 
 static void clear_queues(void)
 {
@@ -263,8 +284,23 @@ static int att_write_callback(hci_con_handle_t connection_handle, uint16_t att_h
 
 // ---- Connection events -------------------------------------------------------------------------------------------
 
+// JieLi's controller registers its two link-layer interrupts at priority 2 on core 0 (le_hw_init, in btctrler.a). The
+// key scan's interrupts run on the same core at 4 and 5 (scan_hw.c) and take about a third of it, so the radio's
+// waited behind them. Above the scan, they never wait for it. The scan paces itself from its own interrupt, so a
+// radio interrupt ahead of it only stretches one scan step by that long.
+// request_irq with no handler sets only the priority (and the enable bit, which the controller never clears), as its
+// disassembly shows. Call it only once the controller is running, so the handlers are in place.
+#define RADIO_IRQ_PRIORITY    6
+
+static void raise_radio_interrupts(void)
+{
+    request_irq(IRQ_BLE_EVENT_IDX, RADIO_IRQ_PRIORITY, NULL, 0);
+    request_irq(IRQ_BLE_RX_IDX, RADIO_IRQ_PRIORITY, NULL, 0);
+}
+
 static void connection_started(u16 handle, u16 interval)
 {
+    raise_radio_interrupts();
     ble_op_att_send_init(handle, g_att_ram, ATT_RAM_BUFSIZE, ATT_LOCAL_MTU_SIZE);
 
     os_mutex_pend(&g_lock, 0);
@@ -423,6 +459,29 @@ static void clock_timer_start(u32 jr_ticks)
     }
 }
 
+// Counts a notification the stack took. backlog is what its buffer held just before.
+static void count_sent(const u8 *payload, u32 length, u16 value_handle, u8 with_clock, u8 was_held, u32 backlog)
+{
+    os_mutex_pend(&g_lock, 0);
+    g_stats.notifications++;
+    g_stats.clocks += with_clock;
+    g_stats.held += was_held;
+    if (backlog > g_stats.backlog_peak) {
+        g_stats.backlog_peak = backlog;
+    }
+    u16 stamp;
+    if (value_handle == MU_BLE_GATT_UMP_VALUE && mu_jr_first_timestamp(payload, length, &stamp)) {
+        // JR time wraps every 2.1 s. A message can't wait that long in queues this short.
+        const u32 wait_us = (u32)(u16)((u16)jr_now() - stamp) * MU_JR_MICROSECONDS_PER_TICK;
+        g_stats.stamped++;
+        g_stats.wait_us += wait_us;
+        if (wait_us > g_stats.wait_peak_us) {
+            g_stats.wait_peak_us = wait_us;
+        }
+    }
+    os_mutex_post(&g_lock);
+}
+
 static void sender_task(void *p)
 {
     static u8 payload[ATT_LOCAL_MTU_SIZE];
@@ -431,6 +490,13 @@ static void sender_task(void *p)
     u32 epoch = 0;
     u8 with_clock = 0;       // the notification starts with a JR Clock, stamped just before it goes
     u32 generation = 0;
+    u8 holding = 0;          // something is waiting for the stack's buffer to drain (core/ble_midi.h, mu_ble_hold)
+    u32 hold_since = 0;      // JR time the wait started
+    u8 was_held = 0;         // the notification being built was held back first
+    // The room the stack's buffer has when it's empty: the most it has ever had. It's a little under
+    // ATT_SEND_CBUF_SIZE (about 18 bytes, by the load reports), so counting from that always sees a backlog. Until the
+    // buffer has been seen empty, this is low, which only means holding less.
+    u32 room_empty = 0;
     mu_jr_schedule schedule;
     mu_jr_schedule_stop(&schedule);
 
@@ -440,12 +506,24 @@ static void sender_task(void *p)
 
         int jr = 0;
         int blocked = 0;
+        int held = 0;
         u32 now = 0;
         while (g_con_handle) {
+            // What's still in the stack's buffer. Only this task adds to it, so it can only have shrunk by the time
+            // anything is handed over.
+            u32 room_before = 0;
+            ble_op_att_get_remain(&room_before);
+            if (room_before > room_empty) {
+                room_empty = room_before;
+            }
+            const u32 backlog = room_empty - room_before;
+
             os_mutex_pend(&g_lock, 0);
             if (epoch != g_epoch) {
                 epoch = g_epoch;
                 length = 0;
+                holding = 0;
+                was_held = 0;
             }
             now = jr_now();
             jr = mu_blep_sends_jr(&g_peripheral);
@@ -460,6 +538,27 @@ static void sender_task(void *p)
                 const u32 limit = g_peripheral.payload < sizeof(payload) ? g_peripheral.payload : sizeof(payload);
                 // A clock takes the first word. A message that doesn't fit after it waits for the next notification.
                 with_clock = (u8)mu_jr_schedule_is_due(&schedule, now);
+
+                // While the stack still holds an earlier notification, let messages gather so they go out together.
+                // Timing it needs the load meter's timer; without it, nothing is held.
+                const u32 pending = (u32)(mu_ump_queue_size(&g_replies) + mu_ump_queue_size(&g_events)) * 4u +
+                                    (with_clock ? 4u : 0u);
+                if (!pending) {
+                    holding = 0;
+                } else if (!holding) {
+                    holding = 1;
+                    hold_since = now;
+                }
+                const u32 hold_limit_us = g_interval_us ? g_interval_us : 15000u;
+                if (pending && perf_hz() &&
+                    mu_ble_hold(backlog, pending, limit, (now - hold_since) * MU_JR_MICROSECONDS_PER_TICK,
+                                hold_limit_us)) {
+                    os_mutex_post(&g_lock);
+                    held = 1;
+                    was_held = 1;
+                    break;
+                }
+
                 const u32 start = with_clock ? 4 : 0;
                 length = (u32)mu_blep_next_notification(&g_peripheral, &g_replies, timestamp, payload + start,
                                                         limit - start);
@@ -492,28 +591,61 @@ static void sender_task(void *p)
             const int result = room < length ? BLE_BUFFER_FULL
                                              : ble_op_att_send_data(value_handle, payload, length, ATT_OP_NOTIFY);
             if (result == BLE_CMD_RET_BUSY || result == BLE_BUFFER_FULL) {
+                os_mutex_pend(&g_lock, 0);
+                g_stats.blocked++;
+                os_mutex_post(&g_lock);
                 blocked = 1;
                 break;
             }
             // Sent, or refused for a reason that waiting won't fix, such as the central turning notifications off.
             // Either way it's done. A clock counts as sent only when it was.
             const int sent = result == BLE_CMD_RET_SUCESS;
+            if (sent) {
+                const u32 backlog_at_send = room < room_empty ? room_empty - room : 0;
+                count_sent(payload, length, value_handle, with_clock, was_held, backlog_at_send);
+            }
             if (sent && with_clock) {
                 mu_jr_schedule_advance(&schedule, now);
             }
             with_clock = 0;
             length = 0;
+            holding = 0;
+            was_held = 0;
             if (!sent) {
                 break;   // Try again on the next wake, not straight away.
             }
         }
 
-        // Wake for the next clock. Not while the stack is full: it says when it has room, and a clock can't go before.
-        if (jr && !blocked && schedule.running) {
+        if (held) {
+            // The stack takes from its buffer at connection events, and says nothing when it does, so look again
+            // soon. A clock due meanwhile goes out then.
+            clock_timer_start(HOLD_POLL_JR_TICKS);
+        } else if (jr && !blocked && schedule.running) {
+            // Wake for the next clock. Not while the stack is full: it says when it has room, and a clock can't go
+            // before.
             const u32 due = mu_jr_schedule_due(&schedule);
             clock_timer_start((s32)(due - now) > 0 ? due - now : 1);
         }
     }
+}
+
+void ble_midi_server_report(u32 values[SMK37_LOAD_FIELDS])
+{
+    os_mutex_pend(&g_lock, 0);
+    values[SMK37_LOAD_BLE_NOTIFICATIONS] = g_stats.notifications;
+    values[SMK37_LOAD_BLE_CLOCKS] = g_stats.clocks;
+    values[SMK37_LOAD_BLE_STAMPED] = g_stats.stamped;
+    values[SMK37_LOAD_BLE_WAIT_US] = g_stats.wait_us;
+    values[SMK37_LOAD_BLE_WAIT_PEAK_US] = g_stats.wait_peak_us;
+    values[SMK37_LOAD_BLE_BLOCKED] = g_stats.blocked;
+    values[SMK37_LOAD_BLE_BACKLOG_PEAK] = g_stats.backlog_peak;
+    values[SMK37_LOAD_BLE_INTERVAL_US] = g_con_handle ? g_interval_us : 0;
+    values[SMK37_LOAD_BLE_HELD] = g_stats.held;
+    values[SMK37_LOAD_BLE_PAYLOAD] = g_con_handle ? g_peripheral.payload : 0;
+    values[SMK37_LOAD_BLE_TX_LEVEL] = g_ble_tx_level;
+    values[SMK37_LOAD_BLE_TX_CONFIGURED] = g_ble_tx_configured;
+    memset(&g_stats, 0, sizeof g_stats);
+    os_mutex_post(&g_lock);
 }
 
 u32 ble_midi_server_protocol(void)
@@ -539,8 +671,29 @@ u32 ble_midi_server_send(const u32 *words, u32 count)
 
 // ---- Start-up ----------------------------------------------------------------------------------------------------
 
+// Transmit power, in the controller's levels 0 to 11. JieLi's controller never sends LE packets stronger than a cap
+// that only bt_max_pwr_set changes, and the cap starts at 0, the weakest. The SDK sets it from the product's
+// configuration in apps/common/config/user_cfg.c, which this firmware doesn't run, so it has to be set here, before
+// the stack starts. The keyboard's own configured level is used when there is one: it's what the product shipped
+// with. Otherwise the SDK's default.
+#define TX_LEVEL_MAX            11
+#define BLE_TX_LEVEL_DEFAULT    6
+#define EDR_TX_LEVEL_DEFAULT    8    // classic Bluetooth, which this firmware doesn't use; the SDK's default
+#define EDR_PG_IQ_LEVEL_DEFAULT 6
+
+static void set_transmit_power(void)
+{
+    u8 configured = 0;
+    if (syscfg_read(CFG_BLE_RF_POWER_ID, &configured, 1) > 0) {
+        g_ble_tx_configured = configured;
+    }
+    g_ble_tx_level = configured >= 1 && configured <= TX_LEVEL_MAX ? configured : BLE_TX_LEVEL_DEFAULT;
+    bt_max_pwr_set(EDR_TX_LEVEL_DEFAULT, EDR_PG_IQ_LEVEL_DEFAULT, EDR_PG_IQ_LEVEL_DEFAULT, g_ble_tx_level);
+}
+
 void ble_midi_server_init(void)
 {
+    set_transmit_power();
     os_mutex_create(&g_lock);
     os_sem_create(&g_wake, 0);
     mu_ump_queue_init(&g_events, g_event_store, EVENT_QUEUE_WORDS);

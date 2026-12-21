@@ -1906,6 +1906,13 @@ static void test_ble_ump(void)
     CHECK_EQ(mu_ble_ump_pack(words, 3, bytes), 12);
     CHECK(memcmp(bytes, expected, sizeof expected) == 0);
 
+    // Holding while the stack's buffer drains: only with a backlog, less than a full notification waiting, and within
+    // the limit.
+    CHECK(mu_ble_hold(12, 12, 200, 0, 15000));
+    CHECK(mu_ble_hold(490, 199, 200, 14999, 15000));
+    CHECK(!mu_ble_hold(0, 12, 200, 0, 15000));       // the stack is empty: send now
+    CHECK(!mu_ble_hold(12, 200, 200, 0, 15000));     // a full notification is waiting
+    CHECK(!mu_ble_hold(12, 12, 200, 15000, 15000));  // held long enough
     // A 4-byte, an 8-byte and a 16-byte message back to back: a MIDI 1.0 Control Change, a MIDI 2.0 Pitch Bend at
     // center, and a Function Block Discovery for every block.
     static const uint8_t three[] = {0x22, 0xB0, 0x07, 0x7F, 0x41, 0xE3, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
@@ -2383,6 +2390,19 @@ static void test_jr_words_and_time(void)
     CHECK(!mu_jr_is_timestamp(0x00000000u));   // NOOP
     CHECK(!mu_jr_is_timestamp(0x20203C40u));   // a MIDI 1.0 message whose second nibble pair looks like status 2
 
+    // The first JR Timestamp of a notification, found message by message: a clock, then a MIDI 2.0 note on whose
+    // second word looks like a timestamp, then the timestamp itself.
+    {
+        const uint32_t words[] = {0x00101111u, 0x40903C00u, 0x00202222u, 0x00203333u, 0x40903C00u, 0xFFFF0000u};
+        uint8_t bytes[sizeof words];
+        mu_ble_ump_pack(words, 6, bytes);
+        uint16_t found = 0;
+        CHECK(mu_jr_first_timestamp(bytes, sizeof bytes, &found));
+        CHECK_EQ(found, 0x3333);
+        CHECK(!mu_jr_first_timestamp(bytes, 12, &found));   // only the clock and the note
+        CHECK(!mu_jr_first_timestamp(bytes, 10, &found));   // ends inside the note
+        CHECK(!mu_jr_first_timestamp(bytes, 0, &found));
+    }
     // 24 MHz: 768 counter ticks to a JR tick. The counter wraps in the middle, and nothing is lost to rounding.
     mu_jr_time t;
     mu_jr_time_start(&t, 24000000u, 0xFFFFFF00u);
@@ -3090,7 +3110,7 @@ static void test_load_report(void)
     values[SMK37_LOAD_LIGHT_BIT_NS] = 0xFFFFFFFFu;
 
     uint32_t w[SMK37_LOAD_REPORT_WORDS + 2];
-    CHECK_EQ(SMK37_LOAD_REPORT_WORDS, 38);
+    CHECK_EQ(SMK37_LOAD_REPORT_WORDS, 58);
     CHECK_EQ(smk37_load_report(2, values, w, SMK37_LOAD_REPORT_WORDS - 1), 0);
     CHECK_EQ(smk37_load_report(2, values, w, sizeof w / sizeof w[0]), SMK37_LOAD_REPORT_WORDS);
     CHECK_EQ(w[0], 0x32167D4Cu);   // group 3, a start packet: 7D 4C 01 01 11 51
@@ -3105,7 +3125,7 @@ static void test_load_report(void)
         complete = mu_sysex7_reader_add(&r, w[i], w[i + 1]);
         CHECK_EQ(complete, i + 2 == SMK37_LOAD_REPORT_WORDS);
     }
-    CHECK_EQ(r.length, 113);
+    CHECK_EQ(r.length, 173);
     for (unsigned i = 0; i < SMK37_LOAD_FIELDS; i++)
     {
         CHECK_EQ(load_value(bytes + 3 + 5 * i), values[i]);

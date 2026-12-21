@@ -23,8 +23,11 @@ TAG = (0x7D, 0x4C)
 FIELDS = ("window_ms", "scan_us", "scan_peak_ns", "scan_count", "adc_us", "adc_peak_ns", "adc_count",
           "soft_us", "soft_peak_ns", "soft_count", "nested_us", "control_us", "control_peak_ns",
           "display_us", "display_peak_ns", "light_frames", "sys_khz", "timer_khz", "spi_measured_khz", "spi_khz",
-          "light_baud", "light_bit_ns")
-REPORT_BYTES = 3 + 5 * len(FIELDS)
+          "light_baud", "light_bit_ns", "ble_notifications", "ble_clocks", "ble_stamped", "ble_wait_us",
+          "ble_wait_peak_us", "ble_blocked", "ble_backlog_peak", "ble_interval_us", "ble_held", "ble_payload", "ble_tx_level",
+          "ble_tx_configured")
+# Firmware from before the Bluetooth fields sends only the first 22. The fields it leaves out read as 0.
+SHORTEST_REPORT_BYTES = 3 + 5 * 22
 
 
 # ---- reading the capture ------------------------------------------------------------------------------------------
@@ -74,12 +77,12 @@ def decode(rows):
         if status not in (0, 3) or group not in sysex:
             continue
         message = sysex.pop(group)
-        if tuple(message[:2]) != TAG or len(message) < REPORT_BYTES or message[2] != 0x01:
+        if tuple(message[:2]) != TAG or len(message) < SHORTEST_REPORT_BYTES or message[2] != 0x01:
             continue
         values = {}
         for i, name in enumerate(FIELDS):
             b = message[3 + 5 * i:8 + 5 * i]
-            values[name] = (b[0] << 28) | (b[1] << 21) | (b[2] << 14) | (b[3] << 7) | b[4]
+            values[name] = (b[0] << 28) | (b[1] << 21) | (b[2] << 14) | (b[3] << 7) | b[4] if len(b) == 5 else 0
         reports.append((seconds, values))
     return reports
 
@@ -143,13 +146,33 @@ def describe(reports):
         out.append(f"    display  {share(v['display_us']):5.1f}%  longest {v['display_peak_ns'] / 1000:,.1f} us, "
                    f"{frames:,} light frames ({frames / seconds_in:,.1f} a second)")
         out.append("  Not measured: the USB task and the SDK's own interrupts.")
+        sent = v["ble_notifications"]
+        if sent:
+            stamped = v["ble_stamped"]
+            each = v["ble_wait_us"] / stamped if stamped else 0.0
+            out.append(f"  Bluetooth: {sent:,} notifications ({sent / seconds_in:,.1f} a second), "
+                       f"{v['ble_clocks']:,} with a JR Clock, {stamped:,} with timestamped messages.")
+            out.append(f"    From a message's JR Timestamp to the hand-over to the stack: {each / 1000:.2f} ms on "
+                       f"average, longest {v['ble_wait_peak_us'] / 1000:.2f} ms.")
+            out.append(f"    The stack turned a notification away as full or busy {v['ble_blocked']:,} times. "
+                       f"Most bytes already waiting in it: {v['ble_backlog_peak']:,}.")
+            out.append(f"    Held back while the stack's buffer drained, so messages could go out together: "
+                       f"{v['ble_held']:,} notifications.")
+        if v["ble_interval_us"]:
+            payload = f", up to {v['ble_payload']:,} bytes a notification" if v["ble_payload"] else ""
+            out.append(f"  Bluetooth connection interval now: {v['ble_interval_us'] / 1000:g} ms{payload}.")
+        if v["ble_tx_level"]:
+            configured = v["ble_tx_configured"]
+            source = ("none is configured, so it's the SDK's default" if configured == 0xFFFFFFFF
+                      else f"the keyboard's configuration gives {configured}")
+            out.append(f"  Bluetooth transmit power: level {v['ble_tx_level']} of 11 ({source}).")
         out.append("")
     return "\n".join(out).rstrip()
 
 
 # ---- self-test ----------------------------------------------------------------------------------------------------
 
-def capture_lines(reports, group=0, noise_group=1):
+def capture_lines(reports, group=0, noise_group=1, fields=FIELDS):
     """Builds a MIDI Monitor capture with a load report for each (seconds, {field: value}), with a SysEx on another
     group interleaved with each report's packets, and a note in between."""
     lines = ["Number\tMessage Time\tSince last\tFrom\tChannel\tMessage data\tMessage type\tDetails\t"]
@@ -174,7 +197,7 @@ def capture_lines(reports, group=0, noise_group=1):
 
     for seconds, v in reports:
         data = [0x7D, 0x4C, 0x01]
-        for name in FIELDS:
+        for name in fields:
             x = v[name]
             data += [(x >> 28) & 0x0F, (x >> 21) & 0x7F, (x >> 14) & 0x7F, (x >> 7) & 0x7F, x & 0x7F]
         other = packets([0x7E, 0x7F, 0x0D, 0x70, 1, 2, 3, 4, 5, 6, 7, 8], noise_group)
@@ -222,6 +245,28 @@ def self_test():
           "the pass and its nested time")
     check("all three take 16.0% of core 0." in text, "the three interrupts together, without counting nesting twice")
     check("display    0.3%  longest 2,100.0 us, 1,830 light frames (61.0 a second)" in text, "display and frames")
+
+    check("Bluetooth" not in text, "no Bluetooth lines without Bluetooth")
+    text = describe(decode(read_rows(capture_lines([(1.0, sample(ble_notifications=1500, ble_clocks=300,
+                                                                 ble_stamped=1000, ble_wait_us=4_500_000,
+                                                                 ble_wait_peak_us=31_250, ble_blocked=12,
+                                                                 ble_backlog_peak=240, ble_interval_us=7500,
+                                                                 ble_held=700, ble_payload=197))]))))
+    check("Bluetooth: 1,500 notifications (50.0 a second), 300 with a JR Clock, 1,000 with timestamped" in text,
+          "Bluetooth counts")
+    check("4.50 ms on average, longest 31.25 ms" in text, "Bluetooth wait")
+    check("full or busy 12 times. Most bytes already waiting in it: 240." in text, "Bluetooth stack buffer")
+    check("connection interval now: 7.5 ms, up to 197 bytes a notification." in text, "connection interval")
+
+    # A report from firmware that sends only the first 22 fields: the rest read as 0.
+    older = decode(read_rows(capture_lines([(1.0, sample(ble_notifications=5))], fields=FIELDS[:22])))
+    check(len(older) == 1 and older[0][1] == sample(), "an older, shorter report")
+    check("go out together: 700 notifications." in text, "held notifications")
+    check("transmit power" not in text, "no transmit power line without a level")
+    text = describe(decode(read_rows(capture_lines([(1.0, sample(ble_tx_level=6, ble_tx_configured=0xFFFFFFFF)),
+                                                    (31.0, sample(ble_tx_level=9, ble_tx_configured=9))]))))
+    check("level 6 of 11 (none is configured, so it's the SDK's default)" in text, "default transmit power")
+    check("level 9 of 11 (the keyboard's configuration gives 9)" in text, "configured transmit power")
 
     # A window the host disagrees with is called out.
     text = describe(decode(read_rows(capture_lines([(10.0, first), (45.0, second)]))))

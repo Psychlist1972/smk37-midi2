@@ -85,6 +85,20 @@ int mu_ble1_packet_add(mu_ble1_packet *p, uint16_t timestamp_ms, const uint8_t *
 // Same returns, and -1 for any other kind of UMP, which has no MIDI 1.0 characteristic form here.
 int mu_ble1_packet_add_ump(mu_ble1_packet *p, uint16_t timestamp_ms, uint32_t word0);
 
+// ---- When to hand the stack a notification ---------------------------------------------------------------------------
+
+// Whether a sender should keep what it has to send a little longer, rather than hand it to the Bluetooth stack now.
+// A link carries only a few notifications per connection event. A sender that hands over every message as its own
+// small notification, such as each step of a moving wheel, fills the stack's buffer faster than the link empties it,
+// and every message then waits several intervals there. Holding while the stack still has bytes from an earlier
+// notification lets what comes in meanwhile go out packed into one notification instead.
+//   stack_backlog: bytes from earlier notifications still in the stack's buffer
+//   pending_bytes: what is waiting to be sent; payload: the most one notification carries
+//   held_us: how long it has been held so far; hold_limit_us: the longest it may be held, about one connection
+//   interval, so a stack that never reports an empty buffer can't stop the sender
+// Holds only while the stack has a backlog, there's less than a full notification waiting, and the limit isn't up.
+int mu_ble_hold(size_t stack_backlog, size_t pending_bytes, size_t payload, uint32_t held_us, uint32_t hold_limit_us);
+
 #ifdef __cplusplus
 }
 #endif

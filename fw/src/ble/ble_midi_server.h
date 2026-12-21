@@ -7,6 +7,7 @@
 #define BLE_MIDI_SERVER_H
 
 #include "typedef.h"
+#include "core/load_report.h"
 
 struct sys_event;
 
@@ -23,5 +24,8 @@ u32 ble_midi_server_protocol(void);
 // Queues whole UMP messages for the central. Safe from any task, not from an interrupt. Returns the number of words
 // queued.
 u32 ble_midi_server_send(const u32 *words, u32 count);
+
+// Fills the Bluetooth fields of a load report with what the sender did since the last report, then starts over.
+void ble_midi_server_report(u32 values[SMK37_LOAD_FIELDS]);
 
 #endif

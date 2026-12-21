@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "ble_jr.h"
+#include "ump_message.h"
 
 void mu_jr_time_start(mu_jr_time *t, uint32_t hz, uint32_t counter)
 {
@@ -129,4 +130,26 @@ void mu_jr_schedule_advance(mu_jr_schedule *s, uint32_t now)
     while (slot < last && (int32_t)(now - period_time(s, slot + 1)) >= 0) slot++;
     while ((int32_t)(now - period_time(s, slot)) < 0) slot--;
     s->index = s->burst_count + slot;
+}
+
+int mu_jr_first_timestamp(const uint8_t *payload, size_t length, uint16_t *jr_time)
+{
+    size_t at = 0;
+    while (at + 4 <= length)
+    {
+        const uint32_t word = ((uint32_t)payload[at] << 24) | ((uint32_t)payload[at + 1] << 16) |
+                              ((uint32_t)payload[at + 2] << 8) | payload[at + 3];
+        const size_t size = 4u * mu_ump_words_for_mt((uint8_t)(word >> 28));
+        if (!size || at + size > length)
+        {
+            return 0;
+        }
+        if (mu_jr_is_timestamp(word))
+        {
+            *jr_time = (uint16_t)word;
+            return 1;
+        }
+        at += size;
+    }
+    return 0;
 }

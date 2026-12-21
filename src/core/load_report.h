@@ -55,6 +55,19 @@ enum
                                    // SDK clock it matched
     SMK37_LOAD_LIGHT_BAUD,         // the SPI port's divider for the pad lights
     SMK37_LOAD_LIGHT_BIT_NS,       // one SPI bit at that divider; 0 when the pad lights are off because no divider fit
+    // Bluetooth sending, in the window. All 0 in an image without Bluetooth, or when nothing was sent.
+    SMK37_LOAD_BLE_NOTIFICATIONS,  // notifications handed to the Bluetooth stack
+    SMK37_LOAD_BLE_CLOCKS,         // of those, the ones that started with a JR Clock
+    SMK37_LOAD_BLE_STAMPED,        // of those, the ones that carried a message with a JR Timestamp
+    SMK37_LOAD_BLE_WAIT_US,        // for each stamped one, from its oldest message's JR Timestamp to the hand-over
+    SMK37_LOAD_BLE_WAIT_PEAK_US,
+    SMK37_LOAD_BLE_BLOCKED,        // times the stack turned a notification away as full or busy (it is offered again)
+    SMK37_LOAD_BLE_BACKLOG_PEAK,   // the most bytes already waiting in the stack's buffer at a hand-over
+    SMK37_LOAD_BLE_INTERVAL_US,    // the connection interval at the report; 0 when not connected
+    SMK37_LOAD_BLE_HELD,           // notifications held back while the stack's buffer drained, so messages could gather
+    SMK37_LOAD_BLE_PAYLOAD,        // the most bytes one notification carries, as negotiated; 0 when not connected
+    SMK37_LOAD_BLE_TX_LEVEL,       // LE transmit power level in use, 0 to 11
+    SMK37_LOAD_BLE_TX_CONFIGURED,  // the level the keyboard's configuration gives; all ones when it gives none
     SMK37_LOAD_FIELDS
 };
 
